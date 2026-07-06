@@ -104,9 +104,13 @@ def setup_platform(
     if discovery_info is None:
         return
 
-    client = hass.data[DOMAIN]
+    data_hub = hass.data[DOMAIN]
 
-    add_entities(WaterFurnaceSensor(client, description) for description in SENSORS)
+    add_entities(
+        WaterFurnaceSensor(data_hub, gwid, description)
+        for gwid in data_hub.gwids
+        for description in SENSORS
+    )
 
 
 class WaterFurnaceSensor(SensorEntity):
@@ -115,30 +119,35 @@ class WaterFurnaceSensor(SensorEntity):
     _attr_should_poll = False
 
     def __init__(
-        self, client: WaterFurnaceData, description: SensorEntityDescription
+        self, data_hub: WaterFurnaceData, gwid: str, description: SensorEntityDescription
     ) -> None:
         """Initialize the sensor."""
-        self.client = client
+        self.data_hub = data_hub
+        self.gwid = gwid
         self.entity_description = description
 
+        self._attr_unique_id = f"{gwid}_{description.key}"
         # This ensures that the sensors are isolated per waterfurnace unit
         self.entity_id = ENTITY_ID_FORMAT.format(
-            f"wf_{slugify(self.client.unit)}_{slugify(description.key)}"
+            f"wf_{slugify(gwid)}_{slugify(description.key)}"
         )
 
     async def async_added_to_hass(self) -> None:
         """Register callbacks."""
         self.async_on_remove(
             async_dispatcher_connect(
-                self.hass, UPDATE_TOPIC, self.async_update_callback
+                self.hass,
+                f"{UPDATE_TOPIC}-{self.gwid}",
+                self.async_update_callback,
             )
         )
 
     @callback
     def async_update_callback(self):
         """Update state."""
-        if self.client.data is not None:
+        data = self.data_hub.datas.get(self.gwid)
+        if data is not None:
             self._attr_native_value = getattr(
-                self.client.data, self.entity_description.key, None
+                data, self.entity_description.key, None
             )
             self.async_write_ha_state()
