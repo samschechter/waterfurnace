@@ -1,4 +1,4 @@
-"""Main module."""
+"""Client for WaterFurnace Symphony geothermal systems."""
 
 import copy
 import json
@@ -36,7 +36,8 @@ FAILED_LOGIN = (
 )
 
 TIMEOUT = 30
-ERROR_INTERVAL = 300
+RETRY_INTERVAL = 30
+MAX_RETRY_INTERVAL = 300
 
 WRITE_REQUEST = {
     "cmd": "write",
@@ -114,7 +115,6 @@ class WFError(WFException):
 
 class SymphonyGeothermal:
     def __init__(self, login_url, ws_url, user, passwd, max_fails=5, device=0):
-        _LOGGER.level = logging.DEBUG
         self.login_url = login_url
         self.ws_url = ws_url
         self.user = user
@@ -123,14 +123,17 @@ class SymphonyGeothermal:
         self.gwid = None
         self.sessionid = None
         self.locations = None
+        self.ws = None
+        self.data = None
         self.tid = 0
-        # For retry logic
         self.max_fails = max_fails
-        self.fails = 0
-        _LOGGER.debug(self)
+        # Serializes websocket request/response pairs; reads run on the
+        # polling thread while writes arrive from Home Assistant's
+        # executor threads.
+        self._lock = threading.Lock()
 
     def __repr__(self):
-        return f"<Symphony user={self.user} passwd={self.passwd}>"
+        return f"<Symphony user={self.user}>"
 
     def next_tid(self):
         self.tid = (self.tid + 1) % 100
@@ -165,7 +168,7 @@ class SymphonyGeothermal:
             _LOGGER.debug(f"Response: {res}")
             _LOGGER.debug(f"Response Cookies: {res.cookies}")
             _LOGGER.debug(f"Response Content: {res.content}")
-            if FAILED_LOGIN in res.content:
+            if FAILED_LOGIN in res.text:
                 _LOGGER.error(
                     "Failed to log in, are you sure your user / password are correct"
                 )
@@ -190,22 +193,28 @@ class SymphonyGeothermal:
             "sessionid": self.sessionid,
         }
         self.ws.send(json.dumps(login))
-        # TODO(sdague): we should probably check the response, but
-        # it's not clear anything is useful in it.
         recv = self.ws.recv()
         data = json.loads(recv)
-        _LOGGER.debug("Login response: %s" % data)
+        _LOGGER.debug("Login response: %s", data)
+
+        # An expired or rejected session comes back without the expected
+        # payload; surface that as a WFError so callers retry the login
+        # instead of crashing on a KeyError.
+        try:
+            self.locations = data["locations"]
+            self.gwid = data["locations"][0]["gateways"][self.device]["gwid"]
+        except (KeyError, IndexError, TypeError) as err:
+            raise WFError(f"Unexpected websocket login response: {data}") from err
 
         self.data = data
-        self.locations = data["locations"]
-        self.gwid = data["locations"][0]["gateways"][self.device]["gwid"]
         self.next_tid()
 
     def login(self):
-        self._get_session_id()
-        # reset the transaction id if we start over
-        self.tid = 1
-        self._login_ws()
+        with self._lock:
+            self._get_session_id()
+            # reset the transaction id if we start over
+            self.tid = 1
+            self._login_ws()
 
         return self.data
 
@@ -216,102 +225,82 @@ class SymphonyGeothermal:
         except Exception:
             _LOGGER.exception("Can't abort, this might be interesting....")
 
-    def _ws_read(self):
-        req = copy.deepcopy(DATA_REQUEST)
+    def _request(self, template, extra=None):
+        """Send one request and decode the response. Caller must hold the lock."""
+        req = copy.deepcopy(template)
         req["tid"] = self.tid
         req["awlid"] = self.gwid
+        if extra:
+            req.update(extra)
 
-        # req = {"cmd":"read","tid":self.tid,"awlid":"5443B2CABA2C","source":"tstat","zone":0,"rlist":["AWLABCType","iz2_humidity_offset_settings","iz2_humidity","iz2_outdoor_airtemp","ModeOfOperation","LockoutStatusCode","actualcompressorspeed","iz2_z1_activesettings","iz2_z1_roomtemp"]}
-
-        _LOGGER.debug("Req: %s" % req)
-        timer = threading.Timer(10.0, self._abort, [self])
+        _LOGGER.debug("Req: %s", req)
+        timer = threading.Timer(10.0, self._abort)
         timer.start()
-        self.ws.send(json.dumps(req))
-        _LOGGER.debug("Successful send")
-        data = self.ws.recv()
-        _LOGGER.debug("Successful recv")
-        timer.cancel()
-        return data
-
-    def _ws_write(self, data):
-        req = copy.deepcopy(WRITE_REQUEST)
-        req["tid"] = self.tid
-        req["awlid"] = self.gwid
-
-        req.update(data)
-
-        _LOGGER.debug("Req: %s" % req)
-        timer = threading.Timer(10.0, self._abort, [self])
-        timer.start()
-        self.ws.send(json.dumps(req))
-        _LOGGER.debug("Successful send")
-        data = self.ws.recv()
-        _LOGGER.debug("Successful recv")
-        timer.cancel()
-        return data
-
-    def read(self, gwid = None):
-        if gwid is not None:
-            self.gwid = gwid
-
         try:
-            data = self._ws_read()
-            self.next_tid()
-            datadecoded = json.loads(data)
-            _LOGGER.debug("Resp: %s" % datadecoded)
-            if not datadecoded["err"]:
-                return WFReading(datadecoded)
-            raise WFError(datadecoded["err"])
-        except websocket.WebSocketConnectionClosedException:
-            _LOGGER.exception("Websocket closed, probably from a timeout")
-            raise WFWebsocketClosedError
-        except ValueError:
-            _LOGGER.exception(f"Unable to decode data as json: {data}")
-            raise WFWebsocketClosedError
-        except Exception:
-            _LOGGER.exception("Unknown exception, socket probably failed")
-            raise WFWebsocketClosedError
+            self.ws.send(json.dumps(req))
+            raw = self.ws.recv()
+        except websocket.WebSocketException as err:
+            raise WFWebsocketClosedError(
+                "Websocket closed, probably from a timeout"
+            ) from err
+        except Exception as err:
+            raise WFWebsocketClosedError(f"Websocket request failed: {err}") from err
+        finally:
+            timer.cancel()
 
-    def write(self, request_data):
+        self.next_tid()
         try:
-            data = self._ws_write(request_data)
-            self.next_tid()
-            datadecoded = json.loads(data)
-            _LOGGER.debug("Resp: %s" % datadecoded)
-            if not datadecoded["err"]:
-                return True
-            raise WFError(datadecoded["err"])
-        except websocket.WebSocketConnectionClosedException:
-            _LOGGER.exception("Websocket closed, probably from a timeout")
-            raise WFWebsocketClosedError
-        except ValueError:
-            _LOGGER.exception(f"Unable to decode data as json: {data}")
-            raise WFWebsocketClosedError
-        except Exception:
-            _LOGGER.exception("Unknown exception, socket probably failed")
-            raise WFWebsocketClosedError
+            decoded = json.loads(raw)
+        except ValueError as err:
+            raise WFWebsocketClosedError(
+                f"Unable to decode data as json: {raw}"
+            ) from err
 
-    def read_with_retry(self, gwid):
-        if gwid is not None:
-            self.gwid = gwid
+        _LOGGER.debug("Resp: %s", decoded)
+        if decoded.get("err"):
+            raise WFError(decoded["err"])
+        return decoded
 
-        while self.fails <= self.max_fails:
+    def read(self, gwid=None):
+        with self._lock:
+            if gwid is not None:
+                self.gwid = gwid
+            return WFReading(self._request(DATA_REQUEST))
+
+    def write(self, request_data, gwid=None):
+        with self._lock:
+            if gwid is not None:
+                self.gwid = gwid
+            self._request(WRITE_REQUEST, request_data)
+            return True
+
+    def read_with_retry(self, gwid=None):
+        """Read, transparently logging back in and retrying on failure."""
+        fails = 0
+        while True:
             try:
-                if self.fails >= 1:
+                if fails:
                     self.login()
-                    _LOGGER.debug("Reconnected to furnace")
-                data = self.read()
-                self.fails = 0
-                return data
-            except requests.exceptions.RequestException:
-                self.fails = self.fails + 1
-                _LOGGER.exception("relogin failed, trying again")
-                time.sleep(self.fails * ERROR_INTERVAL)
-            except WFWebsocketClosedError:
-                self.fails = self.fails + 1
-                _LOGGER.exception("websocket read failed, reconnecting")
-                time.sleep(self.fails * ERROR_INTERVAL)
-        raise WFWebsocketClosedError("Failed to refresh credentials after retries")
+                    _LOGGER.info("Reconnected to furnace")
+                return self.read(gwid)
+            except WFCredentialError:
+                # The site rejected the credentials; retrying won't help.
+                raise
+            except (WFException, requests.exceptions.RequestException) as err:
+                fails += 1
+                if fails > self.max_fails:
+                    raise WFWebsocketClosedError(
+                        "Failed to refresh credentials after retries"
+                    ) from err
+                delay = min(fails * RETRY_INTERVAL, MAX_RETRY_INTERVAL)
+                _LOGGER.warning(
+                    "Read failed (attempt %s of %s), reconnecting in %ss: %s",
+                    fails,
+                    self.max_fails,
+                    delay,
+                    err,
+                )
+                time.sleep(delay)
 
 
 class WaterFurnace(SymphonyGeothermal):
@@ -325,7 +314,8 @@ class GeoStar(SymphonyGeothermal):
 
 
 class WFReading:
-    def __init__(self, data={}):
+    def __init__(self, data=None):
+        data = data or {}
         self.zone = data.get("zone", 0)
         self.err = data.get("err", "")
         self.awlid = data.get("awlid", "")
@@ -370,9 +360,12 @@ class WFReading:
         # Loop water flow rate (gallons per minute)
         self.waterflowrate = data.get("waterflowrate")
 
+        # IZ2 zones are absent on non-zoned systems
         self.zones = {}
-        for zonenumber in [1, 2]:
+        for zonenumber in (1, 2):
             zone = data.get(f"iz2_z{zonenumber}_activesettings")
+            if zone is None:
+                continue
             zone["roomtemp"] = data.get(f"iz2_z{zonenumber}_roomtemp")
             self.zones[f"z{zonenumber}"] = zone
 
